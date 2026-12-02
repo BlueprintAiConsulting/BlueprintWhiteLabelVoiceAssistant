@@ -1,14 +1,11 @@
 const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
-const { defineSecret } = require("firebase-functions/params");
 const admin = require("firebase-admin");
 
 if (!admin.apps.length) {
   admin.initializeApp();
 }
-
-const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
 const DEFAULT_MODEL_REGISTRY = {
   live_audio_models: ["gemini-3.8-live", "gemini-3.1-flash-live"],
@@ -562,7 +559,7 @@ function wrapPcm16kToWavBase64(pcmBase64) {
 }
 
 exports.voiceReceptionistTurn = onRequest(
-  { cors: false, memory: "1GiB", cpu: 1, minInstances: 1 },
+  { cors: false, memory: "512MiB" },
   async (req, res) => {
     setCorsHeaders(req, res);
 

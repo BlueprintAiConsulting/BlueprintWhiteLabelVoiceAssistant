@@ -113,9 +113,9 @@ registerProcessor('audio-recorder-processor', AudioRecorderProcessor);
 `;
 
 const VERTEX_ENDPOINTS = [
+  "https://us-central1-blueprint-operations.cloudfunctions.net/voiceReceptionistTurn",
   "https://us-central1-beach-house-tanning-lounge.cloudfunctions.net/voiceReceptionistTurn",
-  "https://voicereceptionistturn-anpvd2og3a-uc.a.run.app",
-  "https://us-central1-blueprint-operations.cloudfunctions.net/voiceReceptionistTurn"
+  "https://voicereceptionistturn-anpvd2og3a-uc.a.run.app"
 ];
 
 async function callVoiceTurnWithFailover(payload: any): Promise<Response> {
