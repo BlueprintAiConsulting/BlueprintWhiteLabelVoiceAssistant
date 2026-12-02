@@ -6,6 +6,7 @@ export interface EphemeralTokenResponse {
   expires_in_seconds: number;
   session_expiration_seconds: number;
   model: string;
+  fallback_models?: string[];
   response_modality: string;
 }
 

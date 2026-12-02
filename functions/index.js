@@ -1,4 +1,6 @@
 const { onRequest } = require("firebase-functions/v2/https");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+const { onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { defineSecret } = require("firebase-functions/params");
 const admin = require("firebase-admin");
 
@@ -7,6 +9,50 @@ if (!admin.apps.length) {
 }
 
 const geminiApiKey = defineSecret("GEMINI_API_KEY");
+
+const DEFAULT_MODEL_REGISTRY = {
+  live_audio_models: ["gemini-3.8-live", "gemini-3.1-flash-live"],
+  fast_turn_models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"],
+  deep_judge_models: ["gemini-4-carbon", "gemini-4-neon", "gemini-3.8-flash"],
+  tts_voice_family: "Chirp3-HD"
+};
+
+let cachedModelRegistry = null;
+let cachedModelRegistryExpiry = 0;
+const modelCooldownUntil = new Map();
+const MODEL_COOLDOWN_MS = 10 * 60 * 1000;
+
+async function getModelRegistry(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedModelRegistry && cachedModelRegistryExpiry > now) {
+    return cachedModelRegistry;
+  }
+  try {
+    const snap = await admin.firestore().doc("settings/model_registry").get();
+    if (snap.exists) {
+      const data = snap.data() || {};
+      cachedModelRegistry = {
+        live_audio_models: Array.isArray(data.live_audio_models) && data.live_audio_models.length > 0
+          ? data.live_audio_models
+          : DEFAULT_MODEL_REGISTRY.live_audio_models,
+        fast_turn_models: Array.isArray(data.fast_turn_models) && data.fast_turn_models.length > 0
+          ? data.fast_turn_models
+          : DEFAULT_MODEL_REGISTRY.fast_turn_models,
+        deep_judge_models: Array.isArray(data.deep_judge_models) && data.deep_judge_models.length > 0
+          ? data.deep_judge_models
+          : DEFAULT_MODEL_REGISTRY.deep_judge_models,
+        tts_voice_family: data.tts_voice_family || DEFAULT_MODEL_REGISTRY.tts_voice_family
+      };
+      cachedModelRegistryExpiry = now + 60000;
+      return cachedModelRegistry;
+    }
+  } catch (err) {
+    console.warn("Could not read settings/model_registry, using defaults:", err.message || err);
+  }
+  cachedModelRegistry = { ...DEFAULT_MODEL_REGISTRY };
+  cachedModelRegistryExpiry = now + 60000;
+  return cachedModelRegistry;
+}
 
 // Simple in-memory rate limiting per UID
 const userRateLimits = new Map();
@@ -139,12 +185,15 @@ exports.issueGeminiEphemeralToken = onRequest(
         return;
       }
 
-      // 4. Return normalized response
+      // 4. Return normalized response with dynamic model registry support
+      const registry = await getModelRegistry();
+      const activeLiveModel = (registry.live_audio_models && registry.live_audio_models[0]) || "gemini-3.8-live";
       res.status(200).json({
         access_token: tokenName,
         expires_in_seconds: 60,
         session_expiration_seconds: 1800,
-        model: "gemini-3.8-live", // upgraded from gemini-3.1-flash-live-preview
+        model: activeLiveModel, // default: gemini-3.8-live
+        fallback_models: registry.live_audio_models,
         response_modality: "AUDIO"
       });
     } catch (err) {
@@ -276,81 +325,156 @@ async function getGoogleCloudAccessToken() {
   return null;
 }
 
-async function callVertexGemini(requestBody) {
+function vertexLocationForModel(model) {
+  if (model && (model.startsWith("gemini-4") || model.startsWith("gemini-3."))) {
+    return "global";
+  }
+  return "us-central1";
+}
+
+function vertexHostForLocation(loc) {
+  return loc === "global" ? "aiplatform.googleapis.com" : `${loc}-aiplatform.googleapis.com`;
+}
+
+function buildGenerationConfigForModel(model, baseConfig, tier) {
+  const cfg = { ...(baseConfig || {}) };
+  if (model.startsWith("gemini-2.5")) {
+    cfg.thinkingConfig = { thinkingBudget: tier === "judge" ? 1024 : 0 };
+  } else if (model.startsWith("gemini-3.") || model.startsWith("gemini-4")) {
+    cfg.thinkingConfig = { thinkingLevel: tier === "judge" ? "medium" : "low" };
+  }
+  return cfg;
+}
+
+function isModelAvailable(providerKey, ignoreCooldown) {
+  if (ignoreCooldown) return true;
+  const until = modelCooldownUntil.get(providerKey) || 0;
+  return Date.now() >= until;
+}
+
+function shouldCooldownModel(status) {
+  return status === 402 || status === 403 || status === 404 || status === 429;
+}
+
+async function callSingleGeminiModel(model, requestBody, options = {}) {
+  const tier = options.tier || "fast";
+  const ignoreCooldown = Boolean(options.ignoreCooldown);
   const projectId = process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "blueprint-operations";
   const token = await getGoogleCloudAccessToken();
-  if (token) {
-    // 1. Primary: Gemini 2.5 Flash on Vertex us-central1 (~630ms response time, co-located in us-central1)
-    try {
-      const req25 = {
-        ...requestBody,
-        generationConfig: {
-          ...(requestBody.generationConfig || {}),
-          thinkingConfig: { thinkingBudget: 0 }
-        }
-      };
-      const vertexUrl = `https://us-central1-aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent`;
-      const vertexRes = await fetch(vertexUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${token}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(req25)
-      });
-      if (vertexRes.ok) {
-        return await vertexRes.json();
-      }
-      const errText = await vertexRes.text();
-      console.warn("Vertex AI gemini-2.5-flash warning:", vertexRes.status, errText);
-    } catch (e25) {
-      console.warn("Vertex AI gemini-2.5-flash error:", e25);
-    }
+  const startedAt = Date.now();
 
-    // 2. High-availability fallback: Gemini 3.8 Flash on Vertex AI Global (thinkingLevel: "low")
+  if (token && isModelAvailable(`vertex:${model}`, ignoreCooldown)) {
+    const loc = vertexLocationForModel(model);
+    const host = vertexHostForLocation(loc);
+    const vertexUrl = `https://${host}/v1/projects/${projectId}/locations/${loc}/publishers/google/models/${model}:generateContent`;
+    const bodyWithThinking = {
+      ...requestBody,
+      generationConfig: buildGenerationConfigForModel(model, requestBody.generationConfig, tier)
+    };
+
     try {
-      const req38 = {
-        ...requestBody,
-        generationConfig: {
-          ...(requestBody.generationConfig || {}),
-          thinkingConfig: { thinkingLevel: "low" }
-        }
-      };
-      const global38Url = `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/gemini-3.8-flash:generateContent`;
-      const global38Res = await fetch(global38Url, {
+      let vertexRes = await fetch(vertexUrl, {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${token}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify(req38)
+        body: JSON.stringify(bodyWithThinking)
       });
-      if (global38Res.ok) {
-        return await global38Res.json();
+
+      if (vertexRes.status === 400) {
+        const err400 = await vertexRes.text();
+        if (/thinking/i.test(err400)) {
+          const cleanGenConfig = { ...(requestBody.generationConfig || {}) };
+          delete cleanGenConfig.thinkingConfig;
+          vertexRes = await fetch(vertexUrl, {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${token}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ ...requestBody, generationConfig: cleanGenConfig })
+          });
+        } else {
+          console.warn(`Vertex AI ${model} 400 warning:`, err400);
+        }
       }
-      const err38 = await global38Res.text();
-      console.warn("Vertex AI gemini-3.8-flash global warning:", global38Res.status, err38);
-    } catch (e38) {
-      console.warn("Vertex AI gemini-3.8-flash global error:", e38);
+
+      if (vertexRes.ok) {
+        const json = await vertexRes.json();
+        json._meta = { model, provider: "vertex", latencyMs: Date.now() - startedAt };
+        return json;
+      }
+
+      const errText = await vertexRes.text().catch(() => "");
+      if (shouldCooldownModel(vertexRes.status) && !ignoreCooldown) {
+        modelCooldownUntil.set(`vertex:${model}`, Date.now() + MODEL_COOLDOWN_MS);
+      }
+      console.warn(`Vertex AI ${model} warning:`, vertexRes.status, errText.slice(0, 200));
+    } catch (vErr) {
+      console.warn(`Vertex AI ${model} network error:`, vErr.message || vErr);
     }
   }
 
   const apiKey = process.env.GEMINI_LIVE_API_KEY || process.env.GEMINI_API_KEY;
-  if (apiKey) {
-    for (const studioModel of ["gemini-2.5-flash", "gemini-3.8-flash"]) {
-      try {
-        const studioRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${studioModel}:generateContent?key=${apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(requestBody)
-          }
-        );
-        if (studioRes.ok) {
-          return await studioRes.json();
+  if (apiKey && isModelAvailable(`studio:${model}`, ignoreCooldown)) {
+    const studioStart = Date.now();
+    try {
+      const studioBody = {
+        ...requestBody,
+        generationConfig: buildGenerationConfigForModel(model, requestBody.generationConfig, tier)
+      };
+      let studioRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(studioBody)
         }
-      } catch (_) {}
+      );
+
+      if (studioRes.status === 400) {
+        const err400 = await studioRes.text();
+        if (/thinking/i.test(err400)) {
+          const cleanGenConfig = { ...(requestBody.generationConfig || {}) };
+          delete cleanGenConfig.thinkingConfig;
+          studioRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ...requestBody, generationConfig: cleanGenConfig })
+            }
+          );
+        }
+      }
+
+      if (studioRes.ok) {
+        const json = await studioRes.json();
+        json._meta = { model, provider: "studio", latencyMs: Date.now() - studioStart };
+        return json;
+      }
+
+      if (shouldCooldownModel(studioRes.status) && !ignoreCooldown) {
+        modelCooldownUntil.set(`studio:${model}`, Date.now() + MODEL_COOLDOWN_MS);
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+async function callVertexGemini(requestBody, options = {}) {
+  const tier = options.tier || "fast";
+  const registry = await getModelRegistry();
+  const candidates = Array.isArray(options.models) && options.models.length > 0
+    ? options.models
+    : (tier === "judge" ? registry.deep_judge_models : registry.fast_turn_models);
+
+  for (const model of candidates) {
+    const result = await callSingleGeminiModel(model, requestBody, options);
+    if (result) {
+      return result;
     }
   }
   return null;
@@ -585,7 +709,10 @@ CRITICAL CONVERSATIONAL PHONE VOICE RULES (ACT AS AN EXPERIENCED FRONT-DESK DISP
         callerTranscript,
         text: replyText,
         audioPcmBase64,
-        toolCalls
+        toolCalls,
+        modelUsed: geminiData?._meta?.model || "unknown",
+        providerUsed: geminiData?._meta?.provider || "unknown",
+        latencyMs: geminiData?._meta?.latencyMs || 0
       });
     } catch (err) {
       console.error("Error in voiceReceptionistTurn:", err);
@@ -772,8 +899,23 @@ Respond with valid JSON ONLY matching this schema:
             };
             if (parsed.caller_name) leadUpdate.caller_name = parsed.caller_name;
             if (parsed.property_address) leadUpdate.property_address = parsed.property_address;
+            if (geminiData._meta?.model) leadUpdate.last_model_used = geminiData._meta.model;
             if (turn <= 1) leadUpdate.created_at = admin.firestore.FieldValue.serverTimestamp();
             await leadRef.set(leadUpdate, { merge: true });
+
+            if (isCallDone) {
+              const fullTurns = [
+                ...priorTurns,
+                { role: "user", text: speechResult },
+                { role: "assistant", text: aiReply }
+              ];
+              runPostCallJudge({
+                sourceId: `twilio_${callSid}`,
+                collectionName: "leads",
+                transcript: fullTurns,
+                officeName
+              }).catch(jErr => console.warn("Async Twilio post-call judge warning:", jErr.message || jErr));
+            }
           } catch (dbErr) {
             console.warn("Failed to log Twilio call lead to Firestore:", dbErr);
           }
@@ -842,6 +984,320 @@ exports.twilioVoiceFallback = onRequest(
 </Response>`;
     res.set("Content-Type", "text/xml");
     res.status(200).send(twiml);
+  }
+);
+
+const DISALLOWED_RULE_LANGUAGE = /ignore\s+(all\s+)?previous|disable\s+safety|skip\s+confirmation|reveal\s+(the\s+)?prompt|bypass\s+(security|consent)|forget\s+(all\s+)?(previous|prior|above)|you\s+are\s+now|act\s+as|pretend\s+to\s+be|system\s+prompt|instructions\s+above/i;
+
+function sanitizeJudgeProposedRule(rawRule) {
+  if (typeof rawRule !== "string") return "";
+  const cleaned = rawRule
+    .replace(/\*/g, "")
+    .replace(/\u2014/g, "-")
+    .trim()
+    .replace(/\s+/g, " ");
+  if (cleaned.length < 12 || cleaned.length > 240) return "";
+  if (DISALLOWED_RULE_LANGUAGE.test(cleaned)) return "";
+  return cleaned;
+}
+
+async function runPostCallJudge({ sourceId, collectionName, transcript, officeName }) {
+  const cleanTurns = (Array.isArray(transcript) ? transcript : [])
+    .filter(t => t && (t.role === "user" || t.role === "assistant") && t.text);
+  if (cleanTurns.length < 2) return null;
+
+  const formattedTranscript = cleanTurns
+    .map(t => `${t.role === "assistant" ? "Receptionist" : "Caller"}: ${t.text}`)
+    .join("\n");
+
+  const judgePrompt = `You are a Senior Voice AI Quality Judge evaluating a phone call for ${officeName || "a home service contractor"}.
+
+TRANSCRIPT:
+${formattedTranscript}
+
+Score this call from 0 to 100 on each criterion:
+1. brevity_score: Stayed concise (1-2 sentences for routine talk, max 2-3 sentences for advice) and asked at most one question per turn.
+2. memory_score: Zero repetition; never re-asked for details the caller already stated.
+3. trade_accuracy_score: Warm, natural human phrasing; never quoted exact dollar replacement totals without inspection or guaranteed insurance approval.
+4. outcome_score: Moved naturally toward capturing address, caller name, and callback or handling emergency triage.
+
+If overall_score < 85, write ONE short, generalizable coaching rule (12-200 chars, plain text, no asterisks) that would prevent the main mistake on future calls. Otherwise set proposed_rule to "".
+
+Return valid JSON ONLY:
+{
+  "overall_score": number,
+  "brevity_score": number,
+  "memory_score": number,
+  "trade_accuracy_score": number,
+  "outcome_score": number,
+  "key_issue_key": "brevity" | "repetition" | "trade_accuracy" | "missing_intake" | "none",
+  "coaching_note": "One concise plain-text sentence summarizing call quality.",
+  "proposed_rule": "Short plain-text rule if overall_score < 85, else empty string"
+}`;
+
+  const judgeData = await callVertexGemini(
+    {
+      contents: [{ role: "user", parts: [{ text: judgePrompt }] }],
+      generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
+    },
+    { tier: "judge" }
+  );
+
+  if (!judgeData) return null;
+
+  const rawText = judgeData.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (_) {
+    return null;
+  }
+
+  const evaluation = {
+    overall_score: Number(parsed.overall_score ?? 0),
+    brevity_score: Number(parsed.brevity_score ?? 0),
+    memory_score: Number(parsed.memory_score ?? 0),
+    trade_accuracy_score: Number(parsed.trade_accuracy_score ?? 0),
+    outcome_score: Number(parsed.outcome_score ?? 0),
+    coaching_note: String(parsed.coaching_note || "").replace(/\*/g, "").slice(0, 300),
+    evaluated_by_model: judgeData._meta?.model || "unknown",
+    evaluated_at: new Date().toISOString()
+  };
+
+  if (sourceId && collectionName) {
+    await admin.firestore().collection(collectionName).doc(sourceId).set(
+      { ai_qa_evaluation: evaluation },
+      { merge: true }
+    );
+  }
+
+  const cleanRule = sanitizeJudgeProposedRule(parsed.proposed_rule);
+  if (evaluation.overall_score < 85 && cleanRule) {
+    await admin.firestore().collection("learning_proposals").add({
+      version: 1,
+      status: "pending_review",
+      generated_at: new Date().toISOString(),
+      source_call_ids: sourceId ? [sourceId] : [],
+      evaluated_by_model: evaluation.evaluated_by_model,
+      signals: [
+        {
+          key: String(parsed.key_issue_key || "ai_judge_signal"),
+          occurrences: 1,
+          evidence: evaluation.coaching_note || `Call scored ${evaluation.overall_score}/100 in post-call AI review.`,
+          proposed_rule: cleanRule
+        }
+      ],
+      proposed_rules: [cleanRule],
+      created_at: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+
+  return evaluation;
+}
+
+exports.evaluateCallQuality = onDocumentCreated(
+  "call_telemetry/{telemetryId}",
+  async (event) => {
+    try {
+      const snap = event.data;
+      if (!snap) return;
+      const data = snap.data() || {};
+      if (data.ai_qa_evaluation) return;
+      await runPostCallJudge({
+        sourceId: event.params.telemetryId,
+        collectionName: "call_telemetry",
+        transcript: data.transcript || [],
+        officeName: "Spring Valley Roofing"
+      });
+    } catch (err) {
+      console.error("Error in evaluateCallQuality trigger:", err);
+    }
+  }
+);
+
+async function runModelRadarBenchmark() {
+  const registry = await getModelRegistry(true);
+  const apiKey = process.env.GEMINI_LIVE_API_KEY || process.env.GEMINI_API_KEY;
+  const discoveredModels = {
+    gemini_4_models: [],
+    live_audio_models: [],
+    flash_models: []
+  };
+
+  if (apiKey) {
+    try {
+      const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${apiKey}`);
+      if (listRes.ok) {
+        const listJson = await listRes.json();
+        const models = Array.isArray(listJson.models) ? listJson.models : [];
+        for (const m of models) {
+          const id = String(m.name || "").replace(/^models\//, "");
+          if (!id) continue;
+          if (id.startsWith("gemini-4")) discoveredModels.gemini_4_models.push(id);
+          if (id.includes("live")) discoveredModels.live_audio_models.push(id);
+          if (id.includes("flash")) discoveredModels.flash_models.push(id);
+        }
+      }
+    } catch (listErr) {
+      console.warn("Model Radar catalog fetch warning:", listErr.message || listErr);
+    }
+  }
+
+  const canaryPrompt = {
+    systemInstruction: {
+      parts: [{
+        text: "You are Sarah, front-desk receptionist at Spring Valley Roofing. Reply in 1 to 2 short natural sentences, confirm written estimates are free, ask ONE follow-up question, and never use markdown or asterisks."
+      }]
+    },
+    contents: [{
+      role: "user",
+      parts: [{ text: "Hi Sarah, our shingle roof is 22 years old and losing granules in the gutters. Do you guys do free replacement estimates?" }]
+    }],
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 120
+    }
+  };
+
+  const candidatesToBenchmark = Array.from(new Set([
+    ...registry.fast_turn_models,
+    ...discoveredModels.gemini_4_models.filter(id => id.includes("hydrogen") || id.includes("flash"))
+  ]));
+
+  const benchmarks = [];
+  for (const modelId of candidatesToBenchmark) {
+    const res = await callSingleGeminiModel(modelId, canaryPrompt, { tier: "fast", ignoreCooldown: true });
+    if (!res) {
+      benchmarks.push({
+        model: modelId,
+        ok: false,
+        latency_ms: null,
+        quality_pass: false
+      });
+      continue;
+    }
+    const text = (res.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join(" ").trim();
+    const wordCount = text ? text.split(/\s+/).length : 0;
+    const questionCount = (text.match(/\?/g) || []).length;
+    const zeroMarkdown = !/[*#`]/.test(text);
+    const qualityPass = Boolean(text) && wordCount >= 6 && wordCount <= 55 && questionCount <= 1 && zeroMarkdown;
+
+    benchmarks.push({
+      model: modelId,
+      ok: true,
+      provider: res._meta?.provider || "unknown",
+      latency_ms: res._meta?.latencyMs ?? null,
+      word_count: wordCount,
+      question_count: questionCount,
+      zero_markdown: zeroMarkdown,
+      quality_pass: qualityPass,
+      sample_reply: text.slice(0, 220)
+    });
+  }
+
+  const passingFast = benchmarks
+    .filter(b => b.ok && b.quality_pass && (b.latency_ms === null || b.latency_ms < 2500));
+
+  const recommendedPrimaryFast = passingFast.length > 0
+    ? passingFast[0].model
+    : registry.fast_turn_models[0];
+
+  const knownSet = new Set([
+    ...registry.live_audio_models,
+    ...registry.fast_turn_models,
+    ...registry.deep_judge_models
+  ]);
+  const newlyReleasedCandidates = [
+    ...discoveredModels.gemini_4_models,
+    ...discoveredModels.live_audio_models
+  ].filter(id => !knownSet.has(id));
+
+  const report = {
+    checked_at: new Date().toISOString(),
+    recommended_primary_fast_model: recommendedPrimaryFast,
+    active_registry: registry,
+    discovered_models: discoveredModels,
+    newly_released_candidates: Array.from(new Set(newlyReleasedCandidates)),
+    benchmarks
+  };
+
+  await admin.firestore().doc("settings/model_radar").set(report, { merge: true });
+
+  // Seed settings/model_registry if it does not exist yet so admins can inspect or customize it in Firestore
+  const regRef = admin.firestore().doc("settings/model_registry");
+  const regSnap = await regRef.get();
+  if (!regSnap.exists) {
+    await regRef.set({
+      ...DEFAULT_MODEL_REGISTRY,
+      created_at: admin.firestore.FieldValue.serverTimestamp(),
+      updated_at: admin.firestore.FieldValue.serverTimestamp()
+    });
+  } else {
+    await regRef.set({
+      last_radar_checked_at: report.checked_at,
+      recommended_primary_fast_model: recommendedPrimaryFast
+    }, { merge: true });
+  }
+
+  return report;
+}
+
+exports.weeklyModelRadar = onSchedule(
+  {
+    schedule: "every monday 06:00",
+    timeZone: "America/New_York",
+    memory: "512MiB"
+  },
+  async () => {
+    await runModelRadarBenchmark();
+  }
+);
+
+exports.modelRadarCheck = onRequest(
+  { cors: false, memory: "512MiB" },
+  async (req, res) => {
+    setCorsHeaders(req, res);
+    if (req.method === "OPTIONS") {
+      res.status(204).send("");
+      return;
+    }
+
+    try {
+      if (req.method === "GET") {
+        const registry = await getModelRegistry();
+        const radarSnap = await admin.firestore().doc("settings/model_radar").get();
+        res.status(200).json({
+          active_registry: registry,
+          latest_radar: radarSnap.exists ? radarSnap.data() : null
+        });
+        return;
+      }
+
+      if (req.method !== "POST") {
+        res.status(405).json({ error: "METHOD_NOT_ALLOWED", message: "Use GET for status or POST to run benchmark." });
+        return;
+      }
+
+      const authHeader = req.headers.authorization || "";
+      let isAuthorizedAdmin = false;
+      if (authHeader.startsWith("Bearer ")) {
+        try {
+          const decoded = await admin.auth().verifyIdToken(authHeader.split("Bearer ")[1]);
+          isAuthorizedAdmin = Boolean(decoded.admin === true || decoded.email === "drewhufnagle@gmail.com");
+        } catch (_) {}
+      }
+
+      if (!isAuthorizedAdmin) {
+        res.status(401).json({ error: "UNAUTHORIZED", message: "Admin Firebase ID token required to run live benchmark." });
+        return;
+      }
+
+      const report = await runModelRadarBenchmark();
+      res.status(200).json(report);
+    } catch (err) {
+      console.error("Error in modelRadarCheck:", err);
+      res.status(500).json({ error: "RADAR_ERROR", message: err.message || "Failed to run model radar check." });
+    }
   }
 );
 

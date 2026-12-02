@@ -398,6 +398,7 @@ export default function Simulator() {
       const session = new GeminiLiveSession({
         accessToken: tokenRes?.access_token,
         apiKey: directApiKey,
+        modelName: tokenRes?.model,
         mediaStream: stream,
         voiceName: loadedVoice,
         personaName: loadedName,

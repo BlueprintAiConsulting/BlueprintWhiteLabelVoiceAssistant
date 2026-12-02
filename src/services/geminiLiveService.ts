@@ -10,6 +10,7 @@ import { CallTelemetry, persistCallTelemetry } from "./observabilityService.ts";
 export interface GeminiLiveOptions {
   accessToken?: string;
   apiKey?: string;
+  modelName?: string;
   officeName?: string;
   voiceName?: string;
   personaName?: string;
@@ -461,10 +462,11 @@ export class GeminiLiveSession {
     };
 
     const systemPrompt = this.options.systemInstruction || buildDynamicSystemPrompt({ settings: effectiveSettings });
+    const resolvedLiveModel = (this.options.modelName || "gemini-3.8-live").replace(/^models\//, "");
 
     const setupPayload = {
       setup: {
-        model: "models/gemini-3.8-live",
+        model: `models/${resolvedLiveModel}`,
         generationConfig: {
           responseModalities: ["AUDIO"],
           speechConfig: {
