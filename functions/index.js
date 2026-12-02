@@ -1,11 +1,14 @@
 const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { defineSecret } = require("firebase-functions/params");
 const admin = require("firebase-admin");
 
 if (!admin.apps.length) {
   admin.initializeApp();
 }
+
+const geminiLiveApiKey = defineSecret("GEMINI_LIVE_API_KEY");
 
 const DEFAULT_MODEL_REGISTRY = {
   live_audio_models: ["gemini-3.8-live", "gemini-3.1-flash-live"],
@@ -96,7 +99,7 @@ function escapeXml(unsafe) {
 }
 
 exports.issueGeminiEphemeralToken = onRequest(
-  { cors: false },
+  { cors: false, secrets: [geminiLiveApiKey] },
   async (req, res) => {
     setCorsHeaders(req, res);
 
@@ -559,7 +562,7 @@ function wrapPcm16kToWavBase64(pcmBase64) {
 }
 
 exports.voiceReceptionistTurn = onRequest(
-  { cors: false, memory: "512MiB" },
+  { cors: false, memory: "512MiB", secrets: [geminiLiveApiKey] },
   async (req, res) => {
     setCorsHeaders(req, res);
 
@@ -719,7 +722,7 @@ CRITICAL CONVERSATIONAL PHONE VOICE RULES (ACT AS AN EXPERIENCED FRONT-DESK DISP
 );
 
 exports.twilioVoiceWebhook = onRequest(
-  { cors: false },
+  { cors: false, secrets: [geminiLiveApiKey] },
   async (req, res) => {
     setCorsHeaders(req, res);
 
@@ -1093,7 +1096,7 @@ Return valid JSON ONLY:
 }
 
 exports.evaluateCallQuality = onDocumentCreated(
-  "call_telemetry/{telemetryId}",
+  { document: "call_telemetry/{telemetryId}", secrets: [geminiLiveApiKey] },
   async (event) => {
     try {
       const snap = event.data;
@@ -1243,7 +1246,8 @@ exports.weeklyModelRadar = onSchedule(
   {
     schedule: "every monday 06:00",
     timeZone: "America/New_York",
-    memory: "512MiB"
+    memory: "512MiB",
+    secrets: [geminiLiveApiKey]
   },
   async () => {
     await runModelRadarBenchmark();
@@ -1251,7 +1255,7 @@ exports.weeklyModelRadar = onSchedule(
 );
 
 exports.modelRadarCheck = onRequest(
-  { cors: false, memory: "512MiB" },
+  { cors: false, memory: "512MiB", secrets: [geminiLiveApiKey] },
   async (req, res) => {
     setCorsHeaders(req, res);
     if (req.method === "OPTIONS") {
