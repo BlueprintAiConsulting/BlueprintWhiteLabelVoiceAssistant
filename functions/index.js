@@ -1096,7 +1096,7 @@ Return valid JSON ONLY:
 }
 
 exports.evaluateCallQuality = onDocumentCreated(
-  { document: "call_telemetry/{telemetryId}", secrets: [geminiLiveApiKey] },
+  "call_telemetry/{telemetryId}",
   async (event) => {
     try {
       const snap = event.data;
@@ -1246,8 +1246,7 @@ exports.weeklyModelRadar = onSchedule(
   {
     schedule: "every monday 06:00",
     timeZone: "America/New_York",
-    memory: "512MiB",
-    secrets: [geminiLiveApiKey]
+    memory: "512MiB"
   },
   async () => {
     await runModelRadarBenchmark();
@@ -1255,7 +1254,7 @@ exports.weeklyModelRadar = onSchedule(
 );
 
 exports.modelRadarCheck = onRequest(
-  { cors: false, memory: "512MiB", secrets: [geminiLiveApiKey] },
+  { cors: false, memory: "512MiB" },
   async (req, res) => {
     setCorsHeaders(req, res);
     if (req.method === "OPTIONS") {
